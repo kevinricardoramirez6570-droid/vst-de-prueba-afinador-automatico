@@ -1,5 +1,3 @@
-mkdir -p .github/workflows
-cat <<'EOF' > .github/workflows/build-windows-vst3.yml
 name: Build CafeTune VST3 Windows
 
 on:
@@ -13,48 +11,1102 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Descargar codigo del repositorio
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Instalar Inno Setup (para crear el instalador .exe)
+      - name: Crear archivos del plugin si el repositorio esta vacio
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "CMakeLists.txt")) {
+            New-Item -ItemType Directory -Force -Path "Source", "installer" | Out-Null
+
+            Set-Content -Path "CMakeLists.txt" -Encoding UTF8 -Value @'
+          cmake_minimum_required(VERSION 3.22)
+
+          project(CafeTune VERSION 1.0.0 LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+
+          include(FetchContent)
+
+          FetchContent_Declare(
+              JUCE
+              GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+              GIT_TAG        8.0.4
+              GIT_SHALLOW    TRUE
+          )
+          FetchContent_MakeAvailable(JUCE)
+
+          juce_add_plugin(CafeTune
+              COMPANY_NAME                "CafeAudio"
+              IS_SYNTH                    FALSE
+              NEEDS_MIDI_INPUT            FALSE
+              NEEDS_MIDI_OUTPUT           FALSE
+              IS_MIDI_EFFECT              FALSE
+              EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+              COPY_PLUGIN_AFTER_BUILD     FALSE
+              PLUGIN_MANUFACTURER_CODE    CfTn
+              PLUGIN_CODE                 Cf01
+              FORMATS                     VST3
+              PRODUCT_NAME                "CafeTune"
+              BUNDLE_ID                   "com.cafeaudio.cafetune"
+              VST3_CATEGORIES             "Fx" "Pitch Shift"
+          )
+
+          target_sources(CafeTune
+              PRIVATE
+                  Source/PluginProcessor.h
+                  Source/PluginProcessor.cpp
+                  Source/PluginEditor.h
+                  Source/PluginEditor.cpp
+                  Source/WarmBrownLookAndFeel.h
+                  Source/PitchDSP.h
+          )
+
+          target_compile_definitions(CafeTune
+              PUBLIC
+                  JUCE_WEB_BROWSER=0
+                  JUCE_USE_CURL=0
+                  JUCE_USE_WIN_WEBVIEW2=0
+                  JUCE_VST3_CAN_REPLACE_VST2=0
+                  JUCE_DISPLAY_SPLASH_SCREEN=0
+                  JUCE_STRICT_REFCOUNTEDPOINTER=1
+                  _USE_MATH_DEFINES
+          )
+
+          if(MSVC)
+              target_compile_options(CafeTune PRIVATE
+                  $<$<CONFIG:Release>:/O2 /Oi /Ot /Gy>
+                  /MP
+              )
+              target_link_options(CafeTune PRIVATE
+                  $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>
+              )
+          endif()
+
+          target_link_libraries(CafeTune
+              PRIVATE
+                  juce::juce_audio_processors
+                  juce::juce_gui_basics
+              PUBLIC
+                  juce::juce_recommended_config_flags
+                  juce::juce_recommended_warning_flags
+          )
+          '@
+
+            Set-Content -Path "Source/PitchDSP.h" -Encoding UTF8 -Value @'
+          #pragma once
+
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdint>
+
+          namespace CafeDSP
+          {
+              inline constexpr float kTwoPi = 6.28318530717958647692f;
+              inline constexpr float kPi    = 3.14159265358979323846f;
+
+              struct VoiceProfile
+              {
+                  const char* name;
+                  float minHz;
+                  float maxHz;
+              };
+
+              inline constexpr std::array<VoiceProfile, 6> kVoiceProfiles {{
+                  { "Soprano",      240.0f, 1150.0f },
+                  { "Alto / Tenor", 160.0f,  780.0f },
+                  { "Tenor",        125.0f,  620.0f },
+                  { "Baritone",      95.0f,  500.0f },
+                  { "Low Male",      75.0f,  420.0f },
+                  { "Full Range",    65.0f, 1200.0f }
+              }};
+
+              struct ScaleDef
+              {
+                  const char* name;
+                  uint16_t mask;
+              };
+
+              inline constexpr std::array<ScaleDef, 12> kScales {{
+                  { "Chromatic",        0b111111111111u },
+                  { "Natural Minor",    0b010110101101u },
+                  { "Harmonic Minor",   0b100110101101u },
+                  { "Melodic Minor",    0b101010101101u },
+                  { "Minor Pentatonic", 0b010010101001u },
+                  { "Blues",            0b010011101001u },
+                  { "Phrygian",         0b010110101011u },
+                  { "Dorian",           0b011010101101u },
+                  { "Mixolydian",       0b011010110101u },
+                  { "Lydian",           0b101011010101u },
+                  { "Major Pentatonic", 0b001010010101u },
+                  { "Major",            0b101010110101u }
+              }};
+
+              inline uint16_t rotateScaleMask (uint16_t baseMask, int rootKey) noexcept
+              {
+                  const int shift = ((rootKey % 12) + 12) % 12;
+                  uint16_t out = 0;
+                  for (int i = 0; i < 12; ++i)
+                      if ((baseMask & (1u << i)) != 0u)
+                          out |= static_cast<uint16_t> (1u << ((i + shift) % 12));
+                  return out;
+              }
+
+              inline float freqToMidi (float hz) noexcept
+              {
+                  return 69.0f + 12.0f * std::log2 (std::max (20.0f, hz) / 440.0f);
+              }
+
+              inline float midiToFreq (float midi) noexcept
+              {
+                  return 440.0f * std::pow (2.0f, (midi - 69.0f) / 12.0f);
+              }
+
+              inline float snapMidiToMask (float midi, uint16_t noteMask) noexcept
+              {
+                  const uint16_t safeMask = (noteMask & 0x0FFFu) == 0u ? 0x0FFFu : static_cast<uint16_t> (noteMask & 0x0FFFu);
+                  const int base = static_cast<int> (std::lround (midi));
+                  int bestMidi = base;
+                  float bestDist = 100.0f;
+                  for (int d = -6; d <= 6; ++d)
+                  {
+                      const int candidate = base + d;
+                      const int pc = ((candidate % 12) + 12) % 12;
+                      if ((safeMask & (1u << pc)) != 0u)
+                      {
+                          const float dist = std::fabs (static_cast<float> (candidate) - midi);
+                          if (dist < bestDist)
+                          {
+                              bestDist = dist;
+                              bestMidi = candidate;
+                          }
+                      }
+                  }
+                  return static_cast<float> (bestMidi);
+              }
+
+              class LowCpuPitchEngine
+              {
+              public:
+                  static constexpr int kAnalysisSize = 1024;
+                  static constexpr int kAnalysisMask = kAnalysisSize - 1;
+                  static constexpr int kDelaySize    = 4096;
+                  static constexpr int kDelayMask    = kDelaySize - 1;
+                  static constexpr int kHopSize      = 256;
+
+                  void prepare (double newSampleRate) noexcept
+                  {
+                      sampleRate = static_cast<float> (std::max (22050.0, newSampleRate));
+                      grainSize  = std::clamp (sampleRate * 0.028f, 256.0f, 1800.0f);
+                      reset();
+                  }
+
+                  void reset() noexcept
+                  {
+                      analysisBuf.fill (0.0f);
+                      delayL.fill (0.0f);
+                      delayR.fill (0.0f);
+                      analysisWrite = 0;
+                      delayWrite    = 0;
+                      hopCounter    = 0;
+                      grainPhase    = 0.0f;
+                      currentRatio  = 1.0f;
+                      targetRatio   = 1.0f;
+                      smoothMidi    = 60.0f;
+                      lastValidMidi = 60.0f;
+                      warmthStateL  = 0.0f;
+                      warmthStateR  = 0.0f;
+                      vibratoEnv    = 0.0f;
+                      energyRms     = 0.0f;
+                      detectedHz.store (0.0f, std::memory_order_relaxed);
+                      targetHz.store (0.0f, std::memory_order_relaxed);
+                      centsError.store (0.0f, std::memory_order_relaxed);
+                      activeNote.store (-1, std::memory_order_relaxed);
+                      signalLevel.store (0.0f, std::memory_order_relaxed);
+                  }
+
+                  struct Params
+                  {
+                      int      voiceIndex = 1;
+                      uint16_t noteMask   = 0x0FFFu;
+                      float    retuneMs   = 35.0f;
+                      float    humanize   = 0.30f;
+                      float    vibrato    = 0.45f;
+                      float    warmth     = 0.25f;
+                      float    mix        = 1.0f;
+                      float    outputGain = 1.0f;
+                      bool     bypass     = false;
+                  };
+
+                  void processBlock (float* left, float* right, int numSamples, const Params& p) noexcept
+                  {
+                      if (left == nullptr || numSamples <= 0)
+                          return;
+                      const bool isStereo = (right != nullptr);
+                      const float effectiveMs = std::max (1.5f, p.retuneMs + p.humanize * 42.0f);
+                      const float retuneAlpha = 1.0f - std::exp (-1.0f / (sampleRate * (effectiveMs * 0.001f)));
+                      const float cutoffHz = 14000.0f - std::clamp (p.warmth, 0.0f, 1.0f) * 9000.0f;
+                      const float lpAlpha  = 1.0f - std::exp (-kTwoPi * cutoffHz / sampleRate);
+
+                      for (int i = 0; i < numSamples; ++i)
+                      {
+                          const float dryL = left[i];
+                          const float dryR = isStereo ? right[i] : dryL;
+                          const float mono = 0.5f * (dryL + dryR);
+
+                          analysisBuf[static_cast<size_t> (analysisWrite)] = mono;
+                          analysisWrite = (analysisWrite + 1) & kAnalysisMask;
+                          delayL[static_cast<size_t> (delayWrite)] = dryL;
+                          delayR[static_cast<size_t> (delayWrite)] = dryR;
+                          energyRms = 0.996f * energyRms + 0.004f * (mono * mono);
+
+                          if (++hopCounter >= kHopSize)
+                          {
+                              hopCounter = 0;
+                              updatePitchEstimate (p);
+                          }
+
+                          currentRatio += retuneAlpha * (targetRatio - currentRatio);
+                          currentRatio = std::clamp (currentRatio, 0.5f, 2.0f);
+
+                          const float phaseSpeed = (1.0f - currentRatio) / grainSize;
+                          grainPhase += phaseSpeed;
+                          grainPhase -= std::floor (grainPhase);
+                          const float phase2 = grainPhase + 0.5f - std::floor (grainPhase + 0.5f);
+
+                          const float w1 = 0.5f * (1.0f - std::cos (kTwoPi * grainPhase));
+                          const float w2 = 0.5f * (1.0f - std::cos (kTwoPi * phase2));
+                          const float d1 = 2.0f + grainPhase * grainSize;
+                          const float d2 = 2.0f + phase2 * grainSize;
+
+                          float wetL = readLinear (delayL, delayWrite, d1) * w1 + readLinear (delayL, delayWrite, d2) * w2;
+                          float wetR = isStereo ? (readLinear (delayR, delayWrite, d1) * w1 + readLinear (delayR, delayWrite, d2) * w2) : wetL;
+
+                          warmthStateL += lpAlpha * (wetL - warmthStateL);
+                          warmthStateR += lpAlpha * (wetR - warmthStateR);
+                          const float toneL = p.warmth > 0.01f ? (wetL + p.warmth * (warmthStateL - wetL)) : wetL;
+                          const float toneR = p.warmth > 0.01f ? (wetR + p.warmth * (warmthStateR - wetR)) : wetR;
+
+                          delayWrite = (delayWrite + 1) & kDelayMask;
+
+                          if (p.bypass)
+                          {
+                              left[i] = dryL;
+                              if (isStereo) right[i] = dryR;
+                          }
+                          else
+                          {
+                              const float outL = (dryL * (1.0f - p.mix) + toneL * p.mix) * p.outputGain;
+                              const float outR = (dryR * (1.0f - p.mix) + toneR * p.mix) * p.outputGain;
+                              left[i] = std::isfinite (outL) ? std::clamp (outL, -2.0f, 2.0f) : 0.0f;
+                              if (isStereo) right[i] = std::isfinite (outR) ? std::clamp (outR, -2.0f, 2.0f) : 0.0f;
+                          }
+                      }
+                      signalLevel.store (std::sqrt (std::max (0.0f, energyRms)), std::memory_order_relaxed);
+                  }
+
+                  std::atomic<float> detectedHz  { 0.0f };
+                  std::atomic<float> targetHz    { 0.0f };
+                  std::atomic<float> centsError  { 0.0f };
+                  std::atomic<int>   activeNote  { -1 };
+                  std::atomic<float> signalLevel { 0.0f };
+
+              private:
+                  static float readLinear (const std::array<float, kDelaySize>& buf, int writePos, float delaySamples) noexcept
+                  {
+                      float readPos = static_cast<float> (writePos) - delaySamples;
+                      while (readPos < 0.0f) readPos += static_cast<float> (kDelaySize);
+                      const int i0 = static_cast<int> (readPos) & kDelayMask;
+                      const int i1 = (i0 + 1) & kDelayMask;
+                      const float frac = readPos - std::floor (readPos);
+                      return buf[static_cast<size_t> (i0)] + frac * (buf[static_cast<size_t> (i1)] - buf[static_cast<size_t> (i0)]);
+                  }
+
+                  void updatePitchEstimate (const Params& p) noexcept
+                  {
+                      const float rms = std::sqrt (std::max (0.0f, energyRms));
+                      if (rms < 0.009f || p.bypass)
+                      {
+                          targetRatio = 1.0f;
+                          if (rms < 0.006f)
+                          {
+                              detectedHz.store (0.0f, std::memory_order_relaxed);
+                              targetHz.store (0.0f, std::memory_order_relaxed);
+                              centsError.store (0.0f, std::memory_order_relaxed);
+                              activeNote.store (-1, std::memory_order_relaxed);
+                          }
+                          return;
+                      }
+
+                      const auto& profile = kVoiceProfiles[static_cast<size_t> (std::clamp (p.voiceIndex, 0, static_cast<int> (kVoiceProfiles.size()) - 1))];
+                      const int minLag = std::max (16, static_cast<int> (sampleRate / profile.maxHz));
+                      const int maxLag = std::min (kAnalysisSize / 2 - 2, static_cast<int> (sampleRate / profile.minHz));
+                      if (minLag >= maxLag) return;
+
+                      const int windowLen = kAnalysisSize / 2;
+                      float bestScore = 0.0f;
+                      int bestLag = -1;
+
+                      auto evalScore = [&] (int lag) noexcept
+                      {
+                          float num = 0.0f, denA = 0.0f, denB = 0.0f;
+                          for (int n = 0; n < windowLen; n += 2)
+                          {
+                              const int idxA = (analysisWrite - windowLen + n) & kAnalysisMask;
+                              const int idxB = (idxA - lag) & kAnalysisMask;
+                              const float a = analysisBuf[static_cast<size_t> (idxA)];
+                              const float b = analysisBuf[static_cast<size_t> (idxB)];
+                              num += a * b; denA += a * a; denB += b * b;
+                          }
+                          return num / (std::sqrt (denA * denB) + 1e-9f);
+                      };
+
+                      for (int lag = minLag; lag <= maxLag; ++lag)
+                      {
+                          const float score = evalScore (lag);
+                          if (score > bestScore) { bestScore = score; bestLag = lag; }
+                      }
+
+                      if (bestLag <= minLag || bestLag >= maxLag || bestScore < 0.45f)
+                      {
+                          targetRatio = 1.0f;
+                          return;
+                      }
+
+                      const float prevScore = evalScore (bestLag - 1);
+                      const float nextScore = evalScore (bestLag + 1);
+                      const float denomP = (prevScore - 2.0f * bestScore + nextScore);
+                      const float shift = std::fabs (denomP) > 1e-5f ? std::clamp (0.5f * (prevScore - nextScore) / denomP, -0.5f, 0.5f) : 0.0f;
+                      const float hz = sampleRate / std::max (8.0f, static_cast<float> (bestLag) + shift);
+                      if (hz < profile.minHz * 0.9f || hz > profile.maxHz * 1.1f) return;
+
+                      const float rawMidi = freqToMidi (hz);
+                      smoothMidi = (std::fabs (rawMidi - lastValidMidi) > 10.0f) ? rawMidi : (0.65f * rawMidi + 0.35f * smoothMidi);
+                      lastValidMidi = rawMidi;
+
+                      const float snappedMidi = snapMidiToMask (smoothMidi, p.noteMask);
+                      const float diffSemitones = snappedMidi - rawMidi;
+                      vibratoEnv = 0.85f * vibratoEnv + 0.15f * std::fabs (diffSemitones);
+                      const float vibratoKeep = (vibratoEnv < 0.45f) ? (p.vibrato * 0.65f) : 0.0f;
+                      const float clampedDiff = std::clamp (diffSemitones * (1.0f - vibratoKeep), -12.0f, 12.0f);
+                      targetRatio = std::pow (2.0f, clampedDiff / 12.0f);
+
+                      detectedHz.store (hz, std::memory_order_relaxed);
+                      targetHz.store (midiToFreq (snappedMidi), std::memory_order_relaxed);
+                      centsError.store ((rawMidi - snappedMidi) * 100.0f, std::memory_order_relaxed);
+                      activeNote.store (static_cast<int> (std::lround (snappedMidi)), std::memory_order_relaxed);
+                  }
+
+                  float sampleRate = 44100.0f, grainSize = 1235.0f;
+                  int analysisWrite = 0, delayWrite = 0, hopCounter = 0;
+                  float grainPhase = 0.0f, currentRatio = 1.0f, targetRatio = 1.0f;
+                  float smoothMidi = 60.0f, lastValidMidi = 60.0f;
+                  float warmthStateL = 0.0f, warmthStateR = 0.0f, vibratoEnv = 0.0f, energyRms = 0.0f;
+                  std::array<float, kAnalysisSize> analysisBuf {};
+                  std::array<float, kDelaySize> delayL {}, delayR {};
+              };
+          }
+          '@
+
+            Set-Content -Path "Source/PluginProcessor.h" -Encoding UTF8 -Value @'
+          #pragma once
+
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include "PitchDSP.h"
+          #include <atomic>
+
+          class CafeTuneAudioProcessor final : public juce::AudioProcessor
+          {
+          public:
+              CafeTuneAudioProcessor();
+              ~CafeTuneAudioProcessor() override = default;
+
+              void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+              void releaseResources() override;
+              bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+              void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+              using AudioProcessor::processBlock;
+
+              juce::AudioProcessorEditor* createEditor() override;
+              bool hasEditor() const override { return true; }
+              const juce::String getName() const override { return JucePlugin_Name; }
+              bool acceptsMidi() const override { return false; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 0.0; }
+
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram (int) override {}
+              const juce::String getProgramName (int) override { return {}; }
+              void changeProgramName (int, const juce::String&) override {}
+
+              void getStateInformation (juce::MemoryBlock& destData) override;
+              void setStateInformation (const void* data, int sizeInBytes) override;
+
+              juce::AudioProcessorValueTreeState apvts;
+
+              void resetNoteMaskToScale (int keyIndex, int scaleIndex) noexcept;
+              void toggleNote (int pitchClass) noexcept;
+              uint16_t getNoteMask() const noexcept { return noteMask.load (std::memory_order_relaxed); }
+
+              float getDetectedHz() const noexcept  { return dsp.detectedHz.load (std::memory_order_relaxed); }
+              float getTargetHz() const noexcept    { return dsp.targetHz.load (std::memory_order_relaxed); }
+              float getCentsError() const noexcept  { return dsp.centsError.load (std::memory_order_relaxed); }
+              int   getActiveNote() const noexcept  { return dsp.activeNote.load (std::memory_order_relaxed); }
+              float getSignalLevel() const noexcept { return dsp.signalLevel.load (std::memory_order_relaxed); }
+
+              static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+          private:
+              CafeDSP::LowCpuPitchEngine dsp;
+              std::atomic<uint16_t> noteMask { 0b010110101101u };
+              int lastKey = 0;
+              int lastScale = 1;
+
+              std::atomic<float>* keyParam = nullptr;
+              std::atomic<float>* scaleParam = nullptr;
+              std::atomic<float>* voiceParam = nullptr;
+              std::atomic<float>* bypassParam = nullptr;
+              std::atomic<float>* retuneParam = nullptr;
+              std::atomic<float>* humanizeParam = nullptr;
+              std::atomic<float>* vibratoParam = nullptr;
+              std::atomic<float>* warmthParam = nullptr;
+              std::atomic<float>* mixParam = nullptr;
+              std::atomic<float>* outputParam = nullptr;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CafeTuneAudioProcessor)
+          };
+          '@
+
+            Set-Content -Path "Source/PluginProcessor.cpp" -Encoding UTF8 -Value @'
+          #include "PluginProcessor.h"
+          #include "PluginEditor.h"
+          #include <algorithm>
+          #include <cmath>
+
+          CafeTuneAudioProcessor::CafeTuneAudioProcessor()
+              : AudioProcessor (BusesProperties()
+                  .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                  .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+                apvts (*this, nullptr, "PARAMETERS", createParameterLayout())
+          {
+              keyParam      = apvts.getRawParameterValue ("key");
+              scaleParam    = apvts.getRawParameterValue ("scale");
+              voiceParam    = apvts.getRawParameterValue ("voice");
+              bypassParam   = apvts.getRawParameterValue ("bypass");
+              retuneParam   = apvts.getRawParameterValue ("retune");
+              humanizeParam = apvts.getRawParameterValue ("humanize");
+              vibratoParam  = apvts.getRawParameterValue ("vibrato");
+              warmthParam   = apvts.getRawParameterValue ("warmth");
+              mixParam      = apvts.getRawParameterValue ("mix");
+              outputParam   = apvts.getRawParameterValue ("output");
+              resetNoteMaskToScale (0, 1);
+          }
+
+          juce::AudioProcessorValueTreeState::ParameterLayout CafeTuneAudioProcessor::createParameterLayout()
+          {
+              juce::AudioProcessorValueTreeState::ParameterLayout layout;
+              juce::StringArray keys { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+              juce::StringArray scales {
+                  "Chromatic", "Natural Minor", "Harmonic Minor", "Melodic Minor",
+                  "Minor Pentatonic", "Blues", "Phrygian", "Dorian",
+                  "Mixolydian", "Lydian", "Major Pentatonic", "Major"
+              };
+              juce::StringArray voices { "Soprano", "Alto / Tenor", "Tenor", "Baritone", "Low Male", "Full Range" };
+
+              layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "key", 1 },   "Key",   keys,   0));
+              layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "scale", 1 }, "Scale", scales, 1));
+              layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "voice", 1 }, "Voice", voices, 1));
+              layout.add (std::make_unique<juce::AudioParameterBool>   (juce::ParameterID { "bypass", 1 }, "Bypass", false));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "retune", 1 }, "Retune Speed", juce::NormalisableRange<float> (0.0f, 250.0f, 1.0f), 35.0f));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "humanize", 1 }, "Humanize", juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 30.0f));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "vibrato", 1 }, "Vibrato", juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 45.0f));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "warmth", 1 }, "Warmth", juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 25.0f));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "mix", 1 }, "Mix", juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 100.0f));
+              layout.add (std::make_unique<juce::AudioParameterFloat>  (juce::ParameterID { "output", 1 }, "Output", juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f));
+              return layout;
+          }
+
+          void CafeTuneAudioProcessor::resetNoteMaskToScale (int keyIndex, int scaleIndex) noexcept
+          {
+              const int k = std::clamp (keyIndex, 0, 11);
+              const int s = std::clamp (scaleIndex, 0, static_cast<int> (CafeDSP::kScales.size()) - 1);
+              noteMask.store (CafeDSP::rotateScaleMask (CafeDSP::kScales[static_cast<size_t> (s)].mask, k), std::memory_order_relaxed);
+              lastKey = k;
+              lastScale = s;
+          }
+
+          void CafeTuneAudioProcessor::toggleNote (int pitchClass) noexcept
+          {
+              if (pitchClass < 0 || pitchClass >= 12) return;
+              const uint16_t current = noteMask.load (std::memory_order_relaxed);
+              uint16_t updated = static_cast<uint16_t> (current ^ static_cast<uint16_t> (1u << pitchClass));
+              if ((updated & 0x0FFFu) == 0u) updated = current;
+              noteMask.store (updated, std::memory_order_relaxed);
+          }
+
+          void CafeTuneAudioProcessor::prepareToPlay (double sampleRate, int) { dsp.prepare (sampleRate); }
+          void CafeTuneAudioProcessor::releaseResources() { dsp.reset(); }
+
+          bool CafeTuneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+          {
+              const auto out = layouts.getMainOutputChannelSet();
+              if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo()) return false;
+              return layouts.getMainInputChannelSet() == out;
+          }
+
+          void CafeTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+          {
+              juce::ScopedNoDenormals noDenormals;
+              juce::ignoreUnused (midiMessages);
+              const int numSamples = buffer.getNumSamples();
+              const int numChannels = getTotalNumInputChannels();
+              for (int ch = numChannels; ch < getTotalNumOutputChannels(); ++ch) buffer.clear (ch, 0, numSamples);
+              if (numSamples <= 0 || numChannels <= 0) return;
+
+              const int curKey   = static_cast<int> (std::lround (keyParam->load (std::memory_order_relaxed)));
+              const int curScale = static_cast<int> (std::lround (scaleParam->load (std::memory_order_relaxed)));
+              if (curKey != lastKey || curScale != lastScale) resetNoteMaskToScale (curKey, curScale);
+
+              CafeDSP::LowCpuPitchEngine::Params p;
+              p.voiceIndex = static_cast<int> (std::lround (voiceParam->load (std::memory_order_relaxed)));
+              p.noteMask   = noteMask.load (std::memory_order_relaxed);
+              p.bypass     = bypassParam->load (std::memory_order_relaxed) > 0.5f;
+              p.retuneMs   = retuneParam->load (std::memory_order_relaxed);
+              p.humanize   = humanizeParam->load (std::memory_order_relaxed) * 0.01f;
+              p.vibrato    = vibratoParam->load (std::memory_order_relaxed) * 0.01f;
+              p.warmth     = warmthParam->load (std::memory_order_relaxed) * 0.01f;
+              p.mix        = mixParam->load (std::memory_order_relaxed) * 0.01f;
+              p.outputGain = std::pow (10.0f, outputParam->load (std::memory_order_relaxed) / 20.0f);
+
+              float* left  = buffer.getWritePointer (0);
+              float* right = (buffer.getNumChannels() > 1) ? buffer.getWritePointer (1) : nullptr;
+              dsp.processBlock (left, right, numSamples, p);
+          }
+
+          void CafeTuneAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+          {
+              auto state = apvts.copyState();
+              state.setProperty ("customNoteMask", static_cast<int> (noteMask.load (std::memory_order_relaxed)), nullptr);
+              if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
+          }
+
+          void CafeTuneAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+          {
+              if (auto xml = getXmlFromBinary (data, sizeInBytes))
+              {
+                  if (xml->hasTagName (apvts.state.getType()))
+                  {
+                      auto vt = juce::ValueTree::fromXml (*xml);
+                      const int savedMask = static_cast<int> (vt.getProperty ("customNoteMask", -1));
+                      apvts.replaceState (vt);
+                      lastKey   = static_cast<int> (std::lround (keyParam->load (std::memory_order_relaxed)));
+                      lastScale = static_cast<int> (std::lround (scaleParam->load (std::memory_order_relaxed)));
+                      if (savedMask > 0 && savedMask <= 0x0FFF)
+                          noteMask.store (static_cast<uint16_t> (savedMask), std::memory_order_relaxed);
+                      else
+                          resetNoteMaskToScale (lastKey, lastScale);
+                  }
+              }
+          }
+
+          juce::AudioProcessorEditor* CafeTuneAudioProcessor::createEditor() { return new CafeTuneAudioProcessorEditor (*this); }
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new CafeTuneAudioProcessor(); }
+          '@
+
+            Set-Content -Path "Source/WarmBrownLookAndFeel.h" -Encoding UTF8 -Value @'
+          #pragma once
+
+          #include <juce_gui_basics/juce_gui_basics.h>
+          #include <cmath>
+
+          namespace CafePalette
+          {
+              inline const juce::Colour chassisTop    { 0xFF33251D };
+              inline const juce::Colour chassisMid    { 0xFF281D16 };
+              inline const juce::Colour chassisBottom { 0xFF241913 };
+              inline const juce::Colour panel         { 0xFF32241C };
+              inline const juce::Colour panelHover    { 0xFF3A2A21 };
+              inline const juce::Colour well          { 0xFF1F1611 };
+              inline const juce::Colour wellInner     { 0xFF19110D };
+              inline const juce::Colour border        { 0xFF4C382B };
+              inline const juce::Colour borderStrong  { 0xFF664C3B };
+              inline const juce::Colour accent        { 0xFFC89B72 };
+              inline const juce::Colour latte         { 0xFFE4CBB2 };
+              inline const juce::Colour cream         { 0xFFF2E9E1 };
+              inline const juce::Colour hazelnut      { 0xFFAE9785 };
+              inline const juce::Colour mutedText     { 0xFF8A7463 };
+              inline const juce::Colour locked        { 0xFF9EB08A };
+              inline const juce::Colour drift         { 0xFFD4A373 };
+              inline const juce::Colour knobBody      { 0xFF3B2B22 };
+              inline const juce::Colour knobRim       { 0xFF553F31 };
+          }
+
+          class WarmBrownLookAndFeel final : public juce::LookAndFeel_V4
+          {
+          public:
+              WarmBrownLookAndFeel()
+              {
+                  setColour (juce::PopupMenu::backgroundColourId, CafePalette::panel);
+                  setColour (juce::PopupMenu::textColourId, CafePalette::cream);
+                  setColour (juce::PopupMenu::highlightedBackgroundColourId, CafePalette::borderStrong);
+                  setColour (juce::PopupMenu::highlightedTextColourId, CafePalette::cream);
+                  setColour (juce::ComboBox::backgroundColourId, CafePalette::well);
+                  setColour (juce::ComboBox::outlineColourId, CafePalette::border);
+                  setColour (juce::ComboBox::textColourId, CafePalette::cream);
+                  setColour (juce::ComboBox::arrowColourId, CafePalette::accent);
+              }
+
+              void drawComboBox (juce::Graphics& g, int width, int height, bool, int, int, int, int, juce::ComboBox& box) override
+              {
+                  const auto bounds = juce::Rectangle<float> (0.5f, 0.5f, width - 1.0f, height - 1.0f);
+                  g.setColour (box.isEnabled() ? CafePalette::well : CafePalette::wellInner);
+                  g.fillRoundedRectangle (bounds, 6.0f);
+                  g.setColour (box.isPopupActive() ? CafePalette::accent : CafePalette::border);
+                  g.drawRoundedRectangle (bounds, 6.0f, 1.0f);
+                  const float cx = static_cast<float> (width) - 14.0f;
+                  const float cy = static_cast<float> (height) * 0.5f;
+                  juce::Path arrow;
+                  arrow.startNewSubPath (cx - 4.0f, cy - 2.0f);
+                  arrow.lineTo (cx, cy + 2.5f);
+                  arrow.lineTo (cx + 4.0f, cy - 2.0f);
+                  g.setColour (CafePalette::accent);
+                  g.strokePath (arrow, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+              }
+
+              juce::Font getComboBoxFont (juce::ComboBox&) override { return juce::Font (juce::FontOptions ("Segoe UI", 12.5f, juce::Font::plain)); }
+              juce::Font getPopupMenuFont() override { return juce::Font (juce::FontOptions ("Segoe UI", 12.5f, juce::Font::plain)); }
+
+              void positionComboBoxText (juce::ComboBox& box, juce::Label& label) override
+              {
+                  label.setBounds (10, 1, box.getWidth() - 28, box.getHeight() - 2);
+                  label.setFont (getComboBoxFont (box));
+                  label.setJustificationType (juce::Justification::centredLeft);
+              }
+
+              void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                                     float sliderPos, float rotaryStartAngle, float rotaryEndAngle, juce::Slider& slider) override
+              {
+                  const float size   = static_cast<float> (juce::jmin (width, height));
+                  const float cx     = static_cast<float> (x) + static_cast<float> (width) * 0.5f;
+                  const float cy     = static_cast<float> (y) + static_cast<float> (height) * 0.5f;
+                  const float radius = size * 0.42f;
+                  const float arcR   = radius + 5.5f;
+                  const float angle  = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+
+                  juce::Path track;
+                  track.addCentredArc (cx, cy, arcR, arcR, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
+                  g.setColour (CafePalette::border);
+                  g.strokePath (track, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                  juce::Path valueArc;
+                  valueArc.addCentredArc (cx, cy, arcR, arcR, 0.0f, rotaryStartAngle, angle, true);
+                  g.setColour (slider.isEnabled() ? CafePalette::accent : CafePalette::mutedText);
+                  g.strokePath (valueArc, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                  g.setColour (juce::Colours::black.withAlpha (0.28f));
+                  g.fillEllipse (cx - radius, cy - radius + 2.5f, radius * 2.0f, radius * 2.0f);
+
+                  juce::ColourGradient bodyGrad (CafePalette::knobBody.brighter (0.12f), cx, cy - radius, CafePalette::well, cx, cy + radius, false);
+                  g.setGradientFill (bodyGrad);
+                  g.fillEllipse (cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+
+                  g.setColour (CafePalette::knobRim);
+                  g.drawEllipse (cx - radius, cy - radius, radius * 2.0f, radius * 2.0f, 1.2f);
+
+                  const float innerR = radius * 0.78f;
+                  g.setColour (CafePalette::cream.withAlpha (0.04f));
+                  g.drawEllipse (cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f, 1.0f);
+
+                  g.setColour (CafePalette::cream);
+                  g.drawLine (cx + std::sin (angle) * (radius * 0.30f), cy - std::cos (angle) * (radius * 0.30f),
+                              cx + std::sin (angle) * (radius * 0.78f), cy - std::cos (angle) * (radius * 0.78f), 2.2f);
+              }
+
+              void drawToggleButton (juce::Graphics& g, juce::ToggleButton& button, bool highlighted, bool) override
+              {
+                  const bool isBypassed = button.getToggleState();
+                  const auto bounds = button.getLocalBounds().toFloat().reduced (0.5f);
+                  g.setColour (isBypassed ? CafePalette::well : CafePalette::panel);
+                  g.fillRoundedRectangle (bounds, 6.0f);
+                  g.setColour (highlighted ? CafePalette::accent : (isBypassed ? CafePalette::border : CafePalette::accent.withAlpha (0.55f)));
+                  g.drawRoundedRectangle (bounds, 6.0f, 1.0f);
+                  g.setFont (juce::Font (juce::FontOptions ("Segoe UI", 11.5f, juce::Font::bold)));
+                  g.setColour (isBypassed ? CafePalette::mutedText : CafePalette::cream);
+                  g.drawText (isBypassed ? "Bypass" : "Activo", bounds, juce::Justification::centred, false);
+              }
+          };
+          '@
+
+            Set-Content -Path "Source/PluginEditor.h" -Encoding UTF8 -Value @'
+          #pragma once
+
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include "PluginProcessor.h"
+          #include "WarmBrownLookAndFeel.h"
+          #include <array>
+
+          class CafeTuneAudioProcessorEditor final : public juce::AudioProcessorEditor,
+                                                     private juce::Timer
+          {
+          public:
+              explicit CafeTuneAudioProcessorEditor (CafeTuneAudioProcessor&);
+              ~CafeTuneAudioProcessorEditor() override;
+
+              void paint (juce::Graphics&) override;
+              void resized() override;
+              void mouseDown (const juce::MouseEvent& event) override;
+
+          private:
+              void timerCallback() override;
+              void drawPitchMonitor (juce::Graphics& g, juce::Rectangle<float> area);
+              void drawNoteBar (juce::Graphics& g, juce::Rectangle<float> area);
+              void drawKnobLabels (juce::Graphics& g);
+
+              CafeTuneAudioProcessor& audioProcessor;
+              WarmBrownLookAndFeel lnf;
+
+              juce::ComboBox keyBox, scaleBox, voiceBox;
+              juce::ToggleButton bypassButton;
+              juce::Slider retuneSlider, humanizeSlider, vibratoSlider, warmthSlider, mixSlider, outputSlider;
+
+              using ComboAttachment  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+              using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+              using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+
+              std::unique_ptr<ComboAttachment>  keyAttachment, scaleAttachment, voiceAttachment;
+              std::unique_ptr<ButtonAttachment> bypassAttachment;
+              std::unique_ptr<SliderAttachment> retuneAttachment, humanizeAttachment, vibratoAttachment, warmthAttachment, mixAttachment, outputAttachment;
+
+              std::array<float, 112> centsHistory {};
+              size_t historyIndex = 0;
+              float displayHz = 0.0f, displayCents = 0.0f, displayLevel = 0.0f;
+              int displayNote = -1;
+              juce::Rectangle<float> noteBarArea;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CafeTuneAudioProcessorEditor)
+          };
+          '@
+
+            Set-Content -Path "Source/PluginEditor.cpp" -Encoding UTF8 -Value @'
+          #include "PluginEditor.h"
+          #include <algorithm>
+          #include <cmath>
+
+          namespace
+          {
+              inline constexpr std::array<const char*, 12> kNoteNames {{ "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }};
+
+              void setupKnob (juce::Slider& s, const juce::String& suffix, int decimals)
+              {
+                  s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                  s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+                  s.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+                  s.setMouseDragSensitivity (160);
+                  s.setTextValueSuffix (suffix);
+                  s.setNumDecimalPlacesToDisplay (decimals);
+              }
+          }
+
+          CafeTuneAudioProcessorEditor::CafeTuneAudioProcessorEditor (CafeTuneAudioProcessor& p)
+              : AudioProcessorEditor (&p), audioProcessor (p)
+          {
+              setLookAndFeel (&lnf);
+              setResizable (false, false);
+              setSize (760, 460);
+
+              keyBox.addItemList ({ "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 1);
+              addAndMakeVisible (keyBox);
+              scaleBox.addItemList ({ "Cromatica", "Menor Natural", "Menor Armonica", "Menor Melodica", "Pentatonica Menor", "Blues", "Frigia (Modo)", "Dorica (Modo)", "Mixolidia (Modo)", "Lidia (Modo)", "Pentatonica Mayor", "Mayor (Jonica)" }, 1);
+              addAndMakeVisible (scaleBox);
+              voiceBox.addItemList ({ "Soprano", "Alto / Tenor", "Tenor", "Baritono", "Low Male", "Rango Completo" }, 1);
+              addAndMakeVisible (voiceBox);
+              addAndMakeVisible (bypassButton);
+
+              setupKnob (retuneSlider,   " ms", 0);
+              setupKnob (humanizeSlider, " %",  0);
+              setupKnob (vibratoSlider,  " %",  0);
+              setupKnob (warmthSlider,   " %",  0);
+              setupKnob (mixSlider,      " %",  0);
+              setupKnob (outputSlider,   " dB", 1);
+
+              retuneSlider.setDoubleClickReturnValue   (true, 35.0);
+              humanizeSlider.setDoubleClickReturnValue (true, 30.0);
+              vibratoSlider.setDoubleClickReturnValue  (true, 45.0);
+              warmthSlider.setDoubleClickReturnValue   (true, 25.0);
+              mixSlider.setDoubleClickReturnValue      (true, 100.0);
+              outputSlider.setDoubleClickReturnValue   (true, 0.0);
+
+              addAndMakeVisible (retuneSlider);
+              addAndMakeVisible (humanizeSlider);
+              addAndMakeVisible (vibratoSlider);
+              addAndMakeVisible (warmthSlider);
+              addAndMakeVisible (mixSlider);
+              addAndMakeVisible (outputSlider);
+
+              keyAttachment      = std::make_unique<ComboAttachment>  (audioProcessor.apvts, "key",      keyBox);
+              scaleAttachment    = std::make_unique<ComboAttachment>  (audioProcessor.apvts, "scale",    scaleBox);
+              voiceAttachment    = std::make_unique<ComboAttachment>  (audioProcessor.apvts, "voice",    voiceBox);
+              bypassAttachment   = std::make_unique<ButtonAttachment> (audioProcessor.apvts, "bypass",   bypassButton);
+              retuneAttachment   = std::make_unique<SliderAttachment> (audioProcessor.apvts, "retune",   retuneSlider);
+              humanizeAttachment = std::make_unique<SliderAttachment> (audioProcessor.apvts, "humanize", humanizeSlider);
+              vibratoAttachment  = std::make_unique<SliderAttachment> (audioProcessor.apvts, "vibrato",  vibratoSlider);
+              warmthAttachment   = std::make_unique<SliderAttachment> (audioProcessor.apvts, "warmth",   warmthSlider);
+              mixAttachment      = std::make_unique<SliderAttachment> (audioProcessor.apvts, "mix",      mixSlider);
+              outputAttachment   = std::make_unique<SliderAttachment> (audioProcessor.apvts, "output",   outputSlider);
+
+              centsHistory.fill (0.0f);
+              startTimerHz (30);
+          }
+
+          CafeTuneAudioProcessorEditor::~CafeTuneAudioProcessorEditor()
+          {
+              stopTimer();
+              setLookAndFeel (nullptr);
+          }
+
+          void CafeTuneAudioProcessorEditor::resized()
+          {
+              keyBox.setBounds       (184, 17, 74,  30);
+              scaleBox.setBounds     (268, 17, 178, 30);
+              voiceBox.setBounds     (456, 17, 162, 30);
+              bypassButton.setBounds (644, 17, 92,  30);
+              noteBarArea = { 24.0f, 244.0f, 712.0f, 50.0f };
+              const int knobSize = 74, startX = 44, stepX = 119, knobY = 322;
+              retuneSlider.setBounds   (startX + stepX * 0, knobY, knobSize, knobSize);
+              humanizeSlider.setBounds (startX + stepX * 1, knobY, knobSize, knobSize);
+              vibratoSlider.setBounds  (startX + stepX * 2, knobY, knobSize, knobSize);
+              warmthSlider.setBounds   (startX + stepX * 3, knobY, knobSize, knobSize);
+              mixSlider.setBounds      (startX + stepX * 4, knobY, knobSize, knobSize);
+              outputSlider.setBounds   (startX + stepX * 5, knobY, knobSize, knobSize);
+          }
+
+          void CafeTuneAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
+          {
+              if (noteBarArea.contains (event.position))
+              {
+                  const float slotW = noteBarArea.getWidth() / 12.0f;
+                  const int idx = std::clamp (static_cast<int> ((event.position.x - noteBarArea.getX()) / slotW), 0, 11);
+                  audioProcessor.toggleNote (idx);
+                  repaint (noteBarArea.toNearestInt().expanded (2));
+              }
+          }
+
+          void CafeTuneAudioProcessorEditor::timerCallback()
+          {
+              const float hz = audioProcessor.getDetectedHz();
+              const float cents = audioProcessor.getCentsError();
+              displayHz = hz;
+              displayCents = displayCents * 0.65f + cents * 0.35f;
+              displayNote = audioProcessor.getActiveNote();
+              displayLevel = displayLevel * 0.72f + audioProcessor.getSignalLevel() * 0.28f;
+              centsHistory[historyIndex] = (hz > 20.0f) ? std::clamp (cents, -50.0f, 50.0f) : 0.0f;
+              historyIndex = (historyIndex + 1) % centsHistory.size();
+              repaint();
+          }
+
+          void CafeTuneAudioProcessorEditor::paint (juce::Graphics& g)
+          {
+              juce::ColourGradient bg (CafePalette::chassisTop, 0.0f, 0.0f, CafePalette::chassisBottom, 0.0f, static_cast<float> (getHeight()), false);
+              g.setGradientFill (bg);
+              g.fillAll();
+              g.setColour (CafePalette::border);
+              g.drawRect (getLocalBounds(), 1);
+              g.setColour (CafePalette::border.withAlpha (0.85f));
+              g.drawHorizontalLine (64, 24.0f, 736.0f);
+
+              g.setFont (juce::Font (juce::FontOptions ("Georgia", 20.0f, juce::Font::plain)));
+              g.setColour (CafePalette::cream);
+              g.drawText (juce::String ("Caf") + juce::String::charToString (0x00e9) + "Tune", 24, 14, 140, 24, juce::Justification::centredLeft, false);
+
+              g.setFont (juce::Font (juce::FontOptions ("Segoe UI", 10.5f, juce::Font::plain)));
+              g.setColour (CafePalette::hazelnut);
+              g.drawText (juce::String ("Vocal Tuner ") + juce::String::charToString (0x00b7) + " VST3", 25, 36, 140, 16, juce::Justification::centredLeft, false);
+
+              drawPitchMonitor (g, { 24.0f, 82.0f, 712.0f, 144.0f });
+              drawNoteBar (g, noteBarArea);
+              g.setColour (CafePalette::border.withAlpha (0.7f));
+              g.drawHorizontalLine (310, 24.0f, 736.0f);
+              drawKnobLabels (g);
+          }
+
+          void CafeTuneAudioProcessorEditor::drawPitchMonitor (juce::Graphics& g, juce::Rectangle<float> area)
+          {
+              g.setColour (CafePalette::well);
+              g.fillRoundedRectangle (area, 10.0f);
+              g.setColour (CafePalette::border);
+              g.drawRoundedRectangle (area, 10.0f, 1.0f);
+
+              const auto leftZone = area.withWidth (168.0f).reduced (18.0f, 16.0f);
+              g.setFont (juce::Font (juce::FontOptions ("Segoe UI", 11.0f, juce::Font::plain)));
+              g.setColour (CafePalette::hazelnut);
+              g.drawText ("Nota", static_cast<int> (leftZone.getX()), static_cast<int> (leftZone.getY()), 100, 14, juce::Justification::centredLeft, false);
+
+              const juce::String noteStr = (displayNote >= 0) ? juce::String (kNoteNames[static_cast<size_t> (((displayNote % 12) + 12) % 12)]) + juce::String (displayNote / 12 - 1) : "--";
+              g.setFont (juce::Font (juce::FontOptions ("Georgia", 46.0f, juce::Font::plain)));
+              g.setColour (displayNote >= 0 ? CafePalette::cream : CafePalette::mutedText);
+              g.drawText (noteStr, static_cast<int> (leftZone.getX()), static_cast<int> (leftZone.getY() + 18.0f), 140, 52, juce::Justification::centredLeft, false);
+
+              const bool inTune = std::fabs (displayCents) < 8.0f && displayNote >= 0;
+              const juce::String centsStr = (displayNote >= 0) ? ((displayCents >= 0.0f ? "+" : "") + juce::String (static_cast<int> (std::lround (displayCents))) + " cents") : "En espera";
+              g.setFont (juce::Font (juce::FontOptions ("Consolas", 12.0f, juce::Font::plain)));
+              g.setColour (displayNote < 0 ? CafePalette::mutedText : (inTune ? CafePalette::locked : CafePalette::drift));
+              g.drawText (centsStr, static_cast<int> (leftZone.getX()), static_cast<int> (leftZone.getBottom() - 26.0f), 140, 18, juce::Justification::centredLeft, false);
+
+              g.setColour (CafePalette::mutedText);
+              g.drawText ((displayHz > 20.0f) ? (juce::String (displayHz, 1) + " Hz") : "-- Hz", static_cast<int> (leftZone.getX()), static_cast<int> (leftZone.getBottom() - 8.0f), 140, 16, juce::Justification::centredLeft, false);
+
+              g.setColour (CafePalette::border.withAlpha (0.65f));
+              g.drawVerticalLine (static_cast<int> (area.getX() + 174.0f), area.getY() + 16.0f, area.getBottom() - 16.0f);
+
+              const auto graph = juce::Rectangle<float> (area.getX() + 194.0f, area.getY() + 20.0f, area.getWidth() - 238.0f, area.getHeight() - 40.0f);
+              const float midY = graph.getCentreY();
+              g.setColour (CafePalette::border.withAlpha (0.45f));
+              g.drawHorizontalLine (static_cast<int> (graph.getY()), graph.getX(), graph.getRight());
+              g.drawHorizontalLine (static_cast<int> (graph.getBottom()), graph.getX(), graph.getRight());
+              g.setColour (CafePalette::accent.withAlpha (0.45f));
+              g.drawHorizontalLine (static_cast<int> (midY), graph.getX(), graph.getRight());
+
+              juce::Path trace;
+              const size_t count = centsHistory.size();
+              for (size_t i = 0; i < count; ++i)
+              {
+                  const size_t idx = (historyIndex + i) % count;
+                  const float px = graph.getX() + (static_cast<float> (i) / static_cast<float> (count - 1)) * graph.getWidth();
+                  const float py = midY - std::clamp (centsHistory[idx] / 50.0f, -1.0f, 1.0f) * (graph.getHeight() * 0.46f);
+                  if (i == 0) trace.startNewSubPath (px, py); else trace.lineTo (px, py);
+              }
+              g.setColour (displayNote >= 0 ? CafePalette::latte : CafePalette::borderStrong);
+              g.strokePath (trace, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+              const auto meter = juce::Rectangle<float> (area.getRight() - 28.0f, area.getY() + 20.0f, 8.0f, area.getHeight() - 40.0f);
+              g.setColour (CafePalette::wellInner);
+              g.fillRoundedRectangle (meter, 4.0f);
+              const float fillNorm = std::clamp (displayLevel * 3.2f, 0.0f, 1.0f);
+              if (fillNorm > 0.01f)
+              {
+                  const float fillH = meter.getHeight() * fillNorm;
+                  g.setColour (CafePalette::accent);
+                  g.fillRoundedRectangle (meter.getX(), meter.getBottom() - fillH, meter.getWidth(), fillH, 4.0f);
+              }
+          }
+
+          void CafeTuneAudioProcessorEditor::drawNoteBar (juce::Graphics& g, juce::Rectangle<float> area)
+          {
+              const uint16_t mask = audioProcessor.getNoteMask();
+              const int activePc = (displayNote >= 0) ? ((displayNote % 12) + 12) % 12 : -1;
+              const float gap = 6.0f, cellW = (area.getWidth() - gap * 11.0f) / 12.0f;
+              g.setFont (juce::Font (juce::FontOptions ("Segoe UI", 12.5f, juce::Font::bold)));
+              for (int i = 0; i < 12; ++i)
+              {
+                  const juce::Rectangle<float> cell (area.getX() + static_cast<float> (i) * (cellW + gap), area.getY(), cellW, area.getHeight());
+                  const bool enabled = (mask & (1u << i)) != 0u;
+                  const bool isCurrent = (i == activePc);
+                  g.setColour (isCurrent && enabled ? CafePalette::accent : (enabled ? CafePalette::panel : CafePalette::well));
+                  g.fillRoundedRectangle (cell, 7.0f);
+                  g.setColour (isCurrent ? CafePalette::latte : (enabled ? CafePalette::borderStrong : CafePalette::border.withAlpha (0.5f)));
+                  g.drawRoundedRectangle (cell, 7.0f, 1.0f);
+                  g.setColour (isCurrent ? CafePalette::wellInner : (enabled ? CafePalette::cream : CafePalette::mutedText));
+                  g.drawText (kNoteNames[static_cast<size_t> (i)], cell, juce::Justification::centred, false);
+              }
+          }
+
+          void CafeTuneAudioProcessorEditor::drawKnobLabels (juce::Graphics& g)
+          {
+              struct KnobMeta { const juce::Slider* slider; const char* label; juce::String value; };
+              const std::array<KnobMeta, 6> items {{
+                  { &retuneSlider,   "Retune",   juce::String (static_cast<int> (std::lround (retuneSlider.getValue())))   + " ms" },
+                  { &humanizeSlider, "Humanize", juce::String (static_cast<int> (std::lround (humanizeSlider.getValue()))) + " %"  },
+                  { &vibratoSlider,  "Vibrato",  juce::String (static_cast<int> (std::lround (vibratoSlider.getValue())))  + " %"  },
+                  { &warmthSlider,   "Warmth",   juce::String (static_cast<int> (std::lround (warmthSlider.getValue())))   + " %"  },
+                  { &mixSlider,      "Mix",      juce::String (static_cast<int> (std::lround (mixSlider.getValue())))      + " %"  },
+                  { &outputSlider,   "Output",   juce::String (outputSlider.getValue(), 1) + " dB" }
+              }};
+              for (const auto& item : items)
+              {
+                  const auto b = item.slider->getBounds();
+                  g.setFont (juce::Font (juce::FontOptions ("Segoe UI", 12.0f, juce::Font::bold)));
+                  g.setColour (CafePalette::cream);
+                  g.drawText (item.label, b.getX() - 10, b.getBottom() + 2, b.getWidth() + 20, 16, juce::Justification::centred, false);
+                  g.setFont (juce::Font (juce::FontOptions ("Consolas", 11.5f, juce::Font::plain)));
+                  g.setColour (CafePalette::hazelnut);
+                  g.drawText (item.value, b.getX() - 10, b.getBottom() + 19, b.getWidth() + 20, 15, juce::Justification::centred, false);
+              }
+          }
+          '@
+
+            Set-Content -Path "installer/CafeTune.iss" -Encoding UTF8 -Value @'
+          #define MyAppName      "CafeTune"
+          #define MyAppVersion   "1.0.0"
+          #define MyAppPublisher "CafeAudio"
+
+          [Setup]
+          AppId={{9B7E4E1F-6B2C-4E19-A4C8-8F34C2A6E101}
+          AppName={#MyAppName} VST3
+          AppVersion={#MyAppVersion}
+          AppPublisher={#MyAppPublisher}
+          DefaultDirName={commoncf64}\VST3\CafeTune.vst3
+          DisableDirPage=yes
+          DefaultGroupName={#MyAppName}
+          OutputDir=..\dist
+          OutputBaseFilename=CafeTune-Windows-VST3-Setup
+          Compression=lzma2/max
+          SolidCompression=yes
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          WizardStyle=modern
+          PrivilegesRequired=admin
+          Uninstallable=yes
+
+          [Languages]
+          Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Files]
+          Source: "..\build\CafeTune_artefacts\Release\VST3\CafeTune.vst3\*"; DestDir: "{commoncf64}\VST3\CafeTune.vst3"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Messages]
+          spanish.WelcomeLabel2=Este asistente instalara el plugin VST3 {#MyAppName} v{#MyAppVersion} (de bajos recursos) en:%n%nC:\Program Files\Common Files\VST3\CafeTune.vst3
+          '@
+          }
+
+      - name: Instalar Inno Setup
         run: choco install innosetup -y --no-progress
 
       - name: Configurar proyecto con CMake (Windows x64 Release)
-        run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
 
       - name: Compilar CafeTune.vst3
-        run: |
-          cmake --build build --config Release --target CafeTune_VST3 --parallel
+        run: cmake --build build --config Release --target CafeTune_VST3 --parallel
 
-      - name: Verificar que CafeTune.vst3 se genero correctamente
+      - name: Verificar CafeTune.vst3
         shell: pwsh
         run: |
           $vstPath = "build\CafeTune_artefacts\Release\VST3\CafeTune.vst3"
-          if (-not (Test-Path $vstPath)) {
-            Write-Error "No se encontro CafeTune.vst3"
-            exit 1
-          }
+          if (-not (Test-Path $vstPath)) { Write-Error "No se encontro CafeTune.vst3"; exit 1 }
           $size = (Get-ChildItem $vstPath -Recurse | Measure-Object -Property Length -Sum).Sum / 1MB
           Write-Host ("CafeTune.vst3 compilado correctamente ({0:N2} MB)" -f $size)
 
-      - name: Empaquetar instalador Windows (.exe)
+      - name: Generar instalador Windows (.exe)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\CafeTune.iss"
-          if (-not (Test-Path "dist\CafeTune-Windows-VST3-Setup.exe")) {
-            Write-Error "No se pudo generar el instalador .exe"
-            exit 1
-          }
+          if (-not (Test-Path "dist\CafeTune-Windows-VST3-Setup.exe")) { Write-Error "No se genero el instalador"; exit 1 }
 
-      - name: Subir plugin CafeTune.vst3 (Artifact)
+      - name: Subir plugin CafeTune.vst3
         uses: actions/upload-artifact@v4
         with:
           name: CafeTune-VST3-Windows-x64
           path: build/CafeTune_artefacts/Release/VST3/CafeTune.vst3
 
-      - name: Subir instalador CafeTune-Windows-VST3-Setup.exe (Artifact)
+      - name: Subir instalador CafeTune-Windows-VST3-Setup.exe
         uses: actions/upload-artifact@v4
         with:
           name: CafeTune-Windows-VST3-Setup
@@ -67,10 +1119,3 @@ jobs:
           files: dist/CafeTune-Windows-VST3-Setup.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-EOF
-git init
-git add .
-git commit -m "CafeTune VST3 Windows v1.0.0"
-git branch -M main
-git remote add origin https://github.com/TU_USUARIO/CafeTune-VST3.git
-git push -u origin main
